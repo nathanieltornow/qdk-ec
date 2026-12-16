@@ -1,6 +1,7 @@
 use crate::misc::index::{CollectedIds, FUTURE_CHECK_CID};
 use crate::{bin, jit};
 use hashbrown::{HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{RwLock, watch};
@@ -67,14 +68,14 @@ pub struct JitGadgetState {
     pub outputs: Vec<watch::Sender<Option<bin::gadget::Connector>>>,
     /// The expanded output checks for each output port - each check is a set of explicit measurements
     /// paired with the accumulated naturally_flipped parity (affine constant)
-    output_checks: Vec<Vec<(HashSet<ExplicitMeasurement>, bool)>>,
+    output_checks: Vec<Vec<(BTreeSet<ExplicitMeasurement>, bool)>>,
     /// build the reverse mapping from input virtual checks to all the finished and unfinished
     /// checks that includes the input virtual check; it has the same type as jit_gadget_type::Error
     /// but doesn't have the base bin::Error information
     pub input_virtual_check_map: Arc<Vec<Vec<jit::jit_gadget_type::Error>>>,
     /// for each gadget, we need to resolve the output virtual checks into concrete checks
     /// indexed by explicit cid and check index
-    output_virtual_checks: watch::Sender<Option<Arc<Vec<HashSet<ExplicitCheck>>>>>,
+    output_virtual_checks: watch::Sender<Option<Arc<Vec<BTreeSet<ExplicitCheck>>>>>,
     pub error_model_ready: bool,
     /// GC holds: an unpublished error model, unconnected outputs, and incoming connector/check references.
     /// Releasing the last hold queues this state for collection; this is not an Arc reference count.
@@ -82,7 +83,10 @@ pub struct JitGadgetState {
 }
 
 /// An explicit measurement with absolute gid instead of remote_gadget index
-#[derive(Eq, PartialEq, Hash, Clone, Debug)]
+///
+/// Measurement sets are ordered by (gid, measurement index), so code that walks a set, such as the numbering of remote
+/// gadgets, visits it in the same order in every compilation.
+#[derive(Eq, PartialEq, Ord, PartialOrd, Hash, Clone, Debug)]
 struct ExplicitMeasurement {
     gid: u64,
     measurement_index: u64,
@@ -115,7 +119,7 @@ struct ErrorTemplate {
 /// Each source is `(absolute_cid, minimum_check_index)`: normalized CID `i + 1` maps to
 /// `sources[i]`, whose minimum index is added back when binding the template to this instance.
 /// Normalized CID zero denotes the current gadget and has no entry in the source vector.
-fn normalize_error_context(gtype: u64, gid: u64, checks: &[HashSet<ExplicitCheck>]) -> (ErrorTemplateKey, Vec<(u64, u64)>) {
+fn normalize_error_context(gtype: u64, gid: u64, checks: &[BTreeSet<ExplicitCheck>]) -> (ErrorTemplateKey, Vec<(u64, u64)>) {
     let mut sources = std::collections::BTreeMap::<u64, u64>::new();
     for check in checks.iter().flatten().filter(|check| check.cid != gid) {
         sources
@@ -152,7 +156,7 @@ fn normalize_error_context(gtype: u64, gid: u64, checks: &[HashSet<ExplicitCheck
 }
 
 fn build_error_template(source_type: &Arc<jit::JitGadgetType>, key: &ErrorTemplateKey) -> ErrorTemplate {
-    let checks: Vec<HashSet<_>> = key
+    let checks: Vec<BTreeSet<_>> = key
         .output_checks
         .iter()
         .map(|checks| checks.iter().cloned().collect())
@@ -398,7 +402,7 @@ impl JitCompiler {
         &self,
         gid: u64,
         token: CancellationToken,
-    ) -> Option<Arc<Vec<HashSet<ExplicitCheck>>>> {
+    ) -> Option<Arc<Vec<BTreeSet<ExplicitCheck>>>> {
         let mut receiver = {
             let gadgets = self.gadgets.read().await;
             let sender = &gadgets[&gid].output_virtual_checks;
@@ -413,7 +417,7 @@ impl JitCompiler {
         }
     }
 
-    async fn publish_output_virtual_checks(&self, gid: u64, checks: Arc<Vec<HashSet<ExplicitCheck>>>) {
+    async fn publish_output_virtual_checks(&self, gid: u64, checks: Arc<Vec<BTreeSet<ExplicitCheck>>>) {
         let targets: HashSet<_> = checks.iter().flatten().map(|check| check.cid).collect();
         let mut gadgets = self.gadgets.write().await;
         assert!(
@@ -560,7 +564,7 @@ impl JitCompiler {
             .clone();
         let gadget_type = jit_gadget_type.base.as_ref().unwrap();
         // Collect the output checks from each input port's input gadget
-        let mut input_checks: Vec<Vec<(HashSet<ExplicitMeasurement>, bool)>> = vec![];
+        let mut input_checks: Vec<Vec<(BTreeSet<ExplicitMeasurement>, bool)>> = vec![];
         let cached_input_map = self.input_virtual_check_maps.read().await.get(&gtype).cloned();
         let input_virtual_check_map = if let Some(map) = cached_input_map {
             map
@@ -711,10 +715,10 @@ impl JitCompiler {
                 let peer_input_checks = &peer_input_check_map[connector.port as usize];
                 // iterate over all the output virtual checks on this port and resolve them using
                 // the resolved information from the peer gadget
-                let mut peer_output_virtual_checks: Option<Arc<Vec<HashSet<ExplicitCheck>>>> = None;
+                let mut peer_output_virtual_checks: Option<Arc<Vec<BTreeSet<ExplicitCheck>>>> = None;
                 for check in peer_input_checks.iter() {
                     // expanding the virtual check into explicit checks
-                    let mut explicit_checks = HashSet::<ExplicitCheck>::new();
+                    let mut explicit_checks = BTreeSet::<ExplicitCheck>::new();
                     for &check_index in check.finished_checks.iter() {
                         let explicit_check = ExplicitCheck {
                             cid: connector.gid,
@@ -837,7 +841,7 @@ impl RemoteGadgetSequencer {
     fn measurements_to_bin_check(
         &mut self,
         jit_check: &jit::jit_gadget_type::Check,
-        measurements: &HashSet<ExplicitMeasurement>,
+        measurements: &BTreeSet<ExplicitMeasurement>,
         naturally_flipped: bool,
         current_gid: u64,
         gadgets: &HashMap<u64, JitGadgetState>,
@@ -858,8 +862,7 @@ impl RemoteGadgetSequencer {
                 measurement_index,
             });
         }
-        // Sort measurements for deterministic ordering (HashSet iteration is
-        // non-deterministic). This is critical for type cache hits across shots.
+        // List local measurements first, then remote ones by remote gadget, so equal checks give equal types.
         check.measurements.sort_by(|a, b| {
             a.remote_gadget
                 .cmp(&b.remote_gadget)
@@ -927,7 +930,7 @@ impl RemoteCheckModelSequencer {
 
     /// Fast path for errors that only reference finished checks (no unfinished checks).
     /// All finished checks are local (cid = current_gid, remote_check_model = None),
-    /// so we skip HashSet construction, hashing, and sorting entirely.
+    /// so we skip building the check set and sorting entirely.
     fn finished_only_to_bin_error(&mut self, jit_error: &jit::jit_gadget_type::Error) -> bin::error_model_type::Error {
         debug_assert!(jit_error.unfinished_checks.is_empty());
         let mut error = jit_error.base.clone().unwrap();
@@ -946,7 +949,7 @@ impl RemoteCheckModelSequencer {
     fn explicit_checks_to_bin_error(
         &mut self,
         jit_error: &jit::jit_gadget_type::Error,
-        explicit_checks: &HashSet<ExplicitCheck>,
+        explicit_checks: &BTreeSet<ExplicitCheck>,
         current_gid: u64,
     ) -> bin::error_model_type::Error {
         let mut error = jit_error.base.clone().unwrap();
@@ -962,8 +965,7 @@ impl RemoteCheckModelSequencer {
                 check_index: explicit_check.check_index,
             });
         }
-        // Sort checks for deterministic ordering (HashSet iteration is
-        // non-deterministic). This is critical for type cache hits across shots.
+        // List local checks first, then remote ones by remote check model, so equal errors give equal types.
         error.checks.sort_by(|a, b| {
             a.remote_check_model
                 .cmp(&b.remote_check_model)
@@ -996,11 +998,11 @@ impl RemoteCheckModelSequencer {
 /// Returns the measurement set and the accumulated `naturally_flipped` parity (affine constant).
 fn expand_check_measurements(
     check: &jit::jit_gadget_type::Check,
-    input_checks: &[Vec<(HashSet<ExplicitMeasurement>, bool)>],
+    input_checks: &[Vec<(BTreeSet<ExplicitMeasurement>, bool)>],
     gid: u64,
-) -> (HashSet<ExplicitMeasurement>, bool) {
+) -> (BTreeSet<ExplicitMeasurement>, bool) {
     let mut naturally_flipped = check.base.as_ref().unwrap().naturally_flipped;
-    let mut measurement_set = HashSet::<ExplicitMeasurement>::new();
+    let mut measurement_set = BTreeSet::<ExplicitMeasurement>::new();
     for measurement in check.measurements.iter() {
         if let Some(input_port) = measurement.input_port {
             let input_port_idx = input_port as usize;
@@ -1036,10 +1038,10 @@ fn expand_check_measurements(
 /// Expand a JIT error into a set of explicit checks by expanding references to unfinished checks
 fn expand_error_checks(
     jit_error: &jit::jit_gadget_type::Error,
-    output_virtual_checks: &[HashSet<ExplicitCheck>],
+    output_virtual_checks: &[BTreeSet<ExplicitCheck>],
     gid: u64,
-) -> HashSet<ExplicitCheck> {
-    let mut check_set = HashSet::<ExplicitCheck>::new();
+) -> BTreeSet<ExplicitCheck> {
+    let mut check_set = BTreeSet::<ExplicitCheck>::new();
     // Start with finished checks (local to this gadget)
     for &check_index in jit_error.finished_checks.iter() {
         let explicit_check = ExplicitCheck { cid: gid, check_index };

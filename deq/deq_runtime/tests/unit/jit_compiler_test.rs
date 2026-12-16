@@ -250,7 +250,7 @@ fn normalized_error_templates_preserve_absolute_checks_and_error_effects() {
         ],
         ..Default::default()
     });
-    let checks: Vec<HashSet<_>> = [
+    let checks: Vec<BTreeSet<_>> = [
         [(20, 5), (30, 10)],
         [(20, 5), (30, 11)],
         [(20, 7), (30, 10)],
@@ -267,7 +267,7 @@ fn normalized_error_templates_preserve_absolute_checks_and_error_effects() {
     let (key, sources) = normalize_error_context(7, 10, &checks);
     let template = build_error_template(&source, &key);
     for (input, output) in source.errors.iter().zip(&template.model_type.errors) {
-        let restored: HashSet<_> = output
+        let restored: BTreeSet<_> = output
             .checks
             .iter()
             .map(|check| {
@@ -291,7 +291,7 @@ fn normalized_error_templates_preserve_absolute_checks_and_error_effects() {
         assert_eq!(output.residual, base.residual);
         assert_eq!(output.readout_flips, base.readout_flips);
     }
-    let shifted: Vec<HashSet<_>> = checks
+    let shifted: Vec<BTreeSet<_>> = checks
         .iter()
         .map(|checks| {
             checks

@@ -2396,3 +2396,49 @@ async fn test_error_model_unblocked_with_measurement() {
     assert_eq!(error_model_type_measure.errors.len(), 1);
     assert_eq!(error_model_type_measure.errors[0].tag, "data measurement flip");
 }
+
+/// Return the repetition-code library of `rep_code_jit_library` with a program in which a check reads measurements of
+/// two other gadgets.
+///
+/// The control block is prepared and idles for one round, the target block is prepared, a CNOT joins them, and each
+/// output is measured. A measurement's checks then read the idle round of the control block and the preparation of
+/// the target block.
+fn rep_code_cnot_library() -> jit::JitLibrary {
+    let gadget = |gtype: u64, connectors: Vec<(u64, u64)>| jit::JitInstruction {
+        gadget: Some(bin::Gadget {
+            gtype,
+            connectors: connectors
+                .into_iter()
+                .map(|(gid, port)| bin::gadget::Connector { gid, port })
+                .collect(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut jit_library = rep_code_jit_library();
+    // gid 1: control preparation, 2: control idle, 3: target preparation, 4: CNOT, 5 and 6: measurements.
+    jit_library.program = vec![
+        gadget(1, vec![]),
+        gadget(3, vec![(1, 0)]),
+        gadget(1, vec![]),
+        gadget(4, vec![(2, 0), (3, 0)]),
+        gadget(2, vec![(4, 0)]),
+        gadget(2, vec![(4, 1)]),
+    ];
+    jit_library
+}
+
+/// Compiling the same program again gives the same check and error model types.
+///
+/// A check that reads measurements of other gadgets numbers those gadgets in the order in which the compiler visits
+/// the check's measurements, and an error numbers the check models it flips in the order in which it visits its
+/// checks. If that order varied, the same check would get another type in another compilation.
+#[tokio::test]
+async fn repeated_compilation_gives_identical_types() {
+    let first = static_jit_compile(rep_code_cnot_library()).await;
+    for _ in 0..64 {
+        let again = static_jit_compile(rep_code_cnot_library()).await;
+        assert_eq!(again.check_model_types, first.check_model_types);
+        assert_eq!(again.error_model_types, first.error_model_types);
+    }
+}
